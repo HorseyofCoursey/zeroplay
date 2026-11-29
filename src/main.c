@@ -50,7 +50,8 @@ typedef struct {
     int         no_downmix;
     float       vol;
     double      start_pos;
-    const char *audio_device;
+    const char *audio_devices[MAX_FILES];
+    int         audio_device_count;
     const char *sub_path;
     float       image_duration_s;
     int         shuffle;
@@ -84,7 +85,9 @@ static void print_usage(void)
         "  --no-downmixing         disable surround to stereo downmix (output as-is)\n"
         "  --vol n                 initial volume 0-200 (default 100)\n"
         "  --pos n                 start position in seconds (video only)\n"
-        "  --audio-device dev      ALSA device (default: auto-detect)\n"
+        "  --audio-device dev      ALSA device (default: auto-detect). Repeat to\n"
+        "                          assign a device per output, in path order; if\n"
+        "                          given once it applies to every output.\n"
         "  --sub path              external subtitle file (.srt)\n"
         "  --hls-bitrate BPS       max HLS bandwidth in bps (or HLS_MAX_BANDWIDTH env)\n"
         "  --yt-quality n          YouTube stream height cap (default: 480)\n"
@@ -162,7 +165,14 @@ static int parse_args(int argc, char *argv[], Options *opt)
             case 'D': opt->no_downmix        = 1;            break;
             case 'v': opt->vol               = atof(optarg); break;
             case 'p': opt->start_pos         = atof(optarg); break;
-            case 'a': opt->audio_device      = optarg;       break;
+            case 'a':
+                if (opt->audio_device_count < MAX_FILES)
+                    opt->audio_devices[opt->audio_device_count++] = optarg;
+                else
+                    fprintf(stderr,
+                            "zeroplay: too many --audio-device flags, ignoring '%s'\n",
+                            optarg);
+                break;
             case 's': opt->sub_path          = optarg;       break;
             case 'd': opt->image_duration_s  = atof(optarg); break;
             case 'F': g_spi_fill             = 1;            break;
@@ -191,10 +201,10 @@ static int parse_args(int argc, char *argv[], Options *opt)
         const char *yq = getenv("YT_QUALITY");
         if (yq) opt->yt_quality = atoi(yq);
     }
-    if (!opt->audio_device) {
+    if (opt->audio_device_count == 0) {
         const char *ad = getenv("AUDIO_DEVICE");
         if (!ad) ad = getenv("MPV_AUDIO_DEVICE");
-        if (ad && strcmp(ad, "auto") != 0) opt->audio_device = ad;
+        if (ad && strcmp(ad, "auto") != 0) opt->audio_devices[opt->audio_device_count++] = ad;
     }
 #ifdef HAVE_WEBSOCKET
     if (!opt->ws_url)       opt->ws_url = getenv("BACKEND_WS_URL");
@@ -607,6 +617,17 @@ static void player_close_pipeline(PlayerContext *p)
     p->eos           = 0;
 }
 
+/* Which --audio-device applies to a given output: one device given
+ * applies to every output (legacy behaviour); otherwise devices map to
+ * outputs by position, and an output past the end auto-detects. */
+static const char *resolve_audio_device(const Options *opt, int output_idx)
+{
+    if (opt->audio_device_count == 0) return NULL;
+    if (opt->audio_device_count == 1) return opt->audio_devices[0];
+    if (output_idx < opt->audio_device_count) return opt->audio_devices[output_idx];
+    return NULL;
+}
+
 static int player_open_video(PlayerContext *p, const char *filename,
                               const char *filename_audio,
                               const Options *opt)
@@ -647,7 +668,7 @@ static int player_open_video(PlayerContext *p, const char *filename,
         }
 
         if (audio_stream && (audio_open(&p->audio, audio_stream,
-                                         opt->audio_device,
+                                         resolve_audio_device(opt, p->output_idx),
                                          &p->audio_queue,
                                          p->no_downmix) == 0)) {
             p->audio.volume = opt->vol / 100.0f;
@@ -805,7 +826,7 @@ static int player_open(PlayerContext *p, const char *path,
 {
     memset(p, 0, sizeof(*p));
     p->output_idx        = output_idx;
-    p->no_audio          = opt->no_audio || (output_idx != 0);
+    p->no_audio          = opt->no_audio;
     p->no_downmix        = opt->no_downmix;
     p->separate_audio    = 0;
     p->image_duration_us = (int64_t)(opt->image_duration_s * 1000000.0);
