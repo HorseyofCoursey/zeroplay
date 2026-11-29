@@ -302,6 +302,21 @@ int demux_init_seamless(DemuxContext *ctx)
     /* Per-loop PTS advance, back in the video stream's own time_base. */
     ctx->video_rebase = (int64_t)(video_loop_sec * vtb.den / vtb.num);
 
+    /* Fallback duration for a video packet, used in demux_run() when the
+     * container leaves pkt->duration at 0 (common for video in MOV/MP4,
+     * unlike audio where it's reliably the frame's sample count). Without
+     * it, the last packet's pts + 0 falls one frame short of video_rebase,
+     * video_done never flips, and EOF tears the loop down instead of
+     * restarting it. */
+    {
+        AVStream *vst = ctx->fmt_ctx->streams[ctx->video_stream_idx];
+        AVRational fr = vst->avg_frame_rate;
+        if (fr.num <= 0 || fr.den <= 0) fr = vst->r_frame_rate;
+        ctx->video_frame_ticks = (fr.num > 0 && fr.den > 0)
+                                ? av_rescale_q(1, av_inv_q(fr), vtb)
+                                : 1;
+    }
+
     if(ctx->audio_stream_idx != -1){
         atb = ctx->fmt_ctx->streams[ctx->audio_stream_idx]->time_base;
 
@@ -356,9 +371,9 @@ int demux_init_seamless(DemuxContext *ctx)
 
     /* Every packet is dropped or faded against these, so a silently wrong
      * value costs the whole stream. Log them. */
-    vlog("demux: seamless — video %.3fs (rebase %lld), audio %.3fs "
-         "(rebase %lld, %d ticks/frame)\n",
-         video_loop_sec, (long long)ctx->video_rebase,
+    vlog("demux: seamless — video %.3fs (rebase %lld, %lld ticks/frame fallback), "
+         "audio %.3fs (rebase %lld, %d ticks/frame)\n",
+         video_loop_sec, (long long)ctx->video_rebase, (long long)ctx->video_frame_ticks,
          audio_loop_sec, (long long)ctx->audio_rebase, audio_frame_ticks);
 
     return 0;
@@ -433,7 +448,8 @@ void demux_run(DemuxContext *ctx)
           }
 
         if (pkt->stream_index == ctx->video_stream_idx) {
-            if (pkt->pts + pkt->duration >= ctx->video_rebase)
+            int64_t vdur = pkt->duration > 0 ? pkt->duration : ctx->video_frame_ticks;
+            if (pkt->pts + vdur >= ctx->video_rebase)
                 video_done = 1;
 
             if (pkt->pts != AV_NOPTS_VALUE) pkt->pts += loop_pts_base_video;
