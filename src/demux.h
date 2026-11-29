@@ -13,6 +13,7 @@ typedef struct {
     int              loop_seamless;        /* 1 = loop actual video seamlessly */
 
     int64_t          video_rebase;      /* rebase-values for seamless looping if audio duration != video-duration */
+    int64_t          video_frame_ticks; /* fallback duration for a video packet when the container leaves pkt->duration unset */
     int64_t          audio_rebase;
     int64_t          sub_rebase;
 
