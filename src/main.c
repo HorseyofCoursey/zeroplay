@@ -48,7 +48,8 @@ typedef struct {
     int         loop_seamless;
     int         no_audio;
     int         no_downmix;
-    float       vol;
+    float       vols[MAX_FILES];
+    int         vol_count;
     double      start_pos;
     const char *audio_devices[MAX_FILES];
     int         audio_device_count;
@@ -83,7 +84,9 @@ static void print_usage(void)
         "  --recursive             recurse into subdirectories when loading files from a folder\n"
         "  --no-audio              disable audio\n"
         "  --no-downmixing         disable surround to stereo downmix (output as-is)\n"
-        "  --vol n                 initial volume 0-200 (default 100)\n"
+        "  --vol n                 initial volume 0-200 (default 100). Repeat to\n"
+        "                          assign a level per output, in path order; if\n"
+        "                          given once it applies to every output.\n"
         "  --pos n                 start position in seconds (video only)\n"
         "  --audio-device dev      ALSA device (default: auto-detect). Repeat to\n"
         "                          assign a device per output, in path order; if\n"
@@ -101,7 +104,9 @@ static void print_usage(void)
         "  --control               read newline commands on stdin, hold the display\n"
         "                          across clips (no console flash between videos).\n"
         "                          commands: load <path> | loadloop <path> | loadp <path> | loadploop <path> | \n"
-        "                          pause | resume | seek | stop | quit. emits 'ended' on stdout when\n"
+        "                          pause | resume | seek | vol <0-200> | mute | unmute | stop | quit.\n"
+        "                          run one --control instance per output (e.g. one per --audio-device)\n"
+        "                          to give each its own independent volume. emits 'ended' on stdout when\n"
         "                          a non-looping clip finishes. an optional initial\n"
         "                          path is auto-looped at startup.\n"
         "\n"
@@ -114,20 +119,20 @@ static void print_usage(void)
         "  p / space               pause / resume\n"
         "  left / right            seek -/+ 1 minute\n"
         "  up / down               seek -/+ 5 minutes\n"
-        "  + / -                   volume up / down\n"
-        "  m                       mute / unmute\n"
+        "  1-%d                     select output (target for +/-/m below)\n"
+        "  + / -                   volume up / down (selected output only)\n"
+        "  m                       mute / unmute (selected output only)\n"
         "  i / o                   previous / next chapter\n"
         "  n                       skip to next playlist item\n"
         "  b                       go to previous playlist item\n"
         "  q / esc                 quit\n",
-        MAX_FILES
+        MAX_FILES, MAX_FILES
     );
 }
 
 static int parse_args(int argc, char *argv[], Options *opt)
 {
     memset(opt, 0, sizeof(*opt));
-    opt->vol              = 100.0f;
     opt->image_duration_s = 10.0f;
 
     static struct option long_opts[] = {
@@ -163,7 +168,14 @@ static int parse_args(int argc, char *argv[], Options *opt)
             case 'R': opt->recurse           = 1;            break;
             case 'n': opt->no_audio          = 1;            break;
             case 'D': opt->no_downmix        = 1;            break;
-            case 'v': opt->vol               = atof(optarg); break;
+            case 'v':
+                if (opt->vol_count < MAX_FILES)
+                    opt->vols[opt->vol_count++] = atof(optarg);
+                else
+                    fprintf(stderr,
+                            "zeroplay: too many --vol flags, ignoring '%s'\n",
+                            optarg);
+                break;
             case 'p': opt->start_pos         = atof(optarg); break;
             case 'a':
                 if (opt->audio_device_count < MAX_FILES)
@@ -224,8 +236,10 @@ static int parse_args(int argc, char *argv[], Options *opt)
     while (optind < argc && opt->path_count < MAX_FILES)
         opt->paths[opt->path_count++] = argv[optind++];
 
-    if (opt->vol < 0)   opt->vol = 0;
-    if (opt->vol > 200) opt->vol = 200;
+    for (int i = 0; i < opt->vol_count; i++) {
+        if (opt->vols[i] < 0)   opt->vols[i] = 0;
+        if (opt->vols[i] > 200) opt->vols[i] = 200;
+    }
     if (opt->image_duration_s < 0) opt->image_duration_s = 0;
 
     return 0;
@@ -628,6 +642,17 @@ static const char *resolve_audio_device(const Options *opt, int output_idx)
     return NULL;
 }
 
+/* Which --vol applies to a given output: one value given applies to every
+ * output (legacy behaviour); otherwise values map to outputs by position,
+ * and an output past the end falls back to the default 100%. */
+static float resolve_vol(const Options *opt, int output_idx)
+{
+    if (opt->vol_count == 0) return 100.0f;
+    if (opt->vol_count == 1) return opt->vols[0];
+    if (output_idx < opt->vol_count) return opt->vols[output_idx];
+    return 100.0f;
+}
+
 static int player_open_video(PlayerContext *p, const char *filename,
                               const char *filename_audio,
                               const Options *opt)
@@ -671,7 +696,7 @@ static int player_open_video(PlayerContext *p, const char *filename,
                                          resolve_audio_device(opt, p->output_idx),
                                          &p->audio_queue,
                                          p->no_downmix) == 0)) {
-            p->audio.volume = opt->vol / 100.0f;
+            p->audio.volume = resolve_vol(opt, p->output_idx) / 100.0f;
             p->audio_active = 1;
 
             if (p->separate_audio) {
@@ -1327,6 +1352,23 @@ static int run_control_mode(Options *opt)
                     if (player.audio_active && audio_started)
                         audio_resume(&player.audio);
                 }
+            } else if (strcmp(cmd, "vol") == 0) {
+                if (!arg || !*arg) {
+                    fprintf(stderr, "zeroplay: vol requires a level 0-200\n");
+                    continue;
+                }
+                float level = atof(arg);
+                if (level < 0)   level = 0;
+                if (level > 200) level = 200;
+                if (player.audio_active) player.audio.volume = level / 100.0f;
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        player.output_idx, level);
+            } else if (strcmp(cmd, "mute") == 0) {
+                if (player.audio_active) player.audio.muted = 1;
+                fprintf(stderr, "zeroplay[%d]: muted\n", player.output_idx);
+            } else if (strcmp(cmd, "unmute") == 0) {
+                if (player.audio_active) player.audio.muted = 0;
+                fprintf(stderr, "zeroplay[%d]: unmuted\n", player.output_idx);
             } else if (strcmp(cmd, "stop") == 0) {
                 player_close_pipeline(&player);
                 current_loop    = 0;
@@ -1550,6 +1592,7 @@ int main(int argc, char *argv[])
 
     int paused = 0;
     int quit   = 0;
+    int selected_output = 0;  /* which output +/-/m apply to; switch with 1-4 */
 
     while (!quit) {
         if (g_signal_quit) { quit = 1; break; }
@@ -1557,6 +1600,15 @@ int main(int argc, char *argv[])
         int key = key_poll();
 
         if (key == 'q' || key == 'Q' || key == 27) { quit = 1; break; }
+
+        if (key >= '1' && key <= '0' + MAX_FILES) {
+            int idx = key - '1';
+            if (idx < opened) {
+                selected_output = idx;
+                fprintf(stderr, "zeroplay: output %d selected (vol/mute target)\n",
+                        selected_output);
+            }
+        }
 
         if (key == 'p' || key == 'P' || key == ' ') {
             paused = !paused;
@@ -1575,29 +1627,25 @@ int main(int argc, char *argv[])
         }
 
         if (key == '+' || key == '=') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    float v = audio_volume_up(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: volume %.0f%%\n", v * 100.0f);
-                }
+            if (players[selected_output].audio_active) {
+                float v = audio_volume_up(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        selected_output, v * 100.0f);
+            }
         }
         if (key == '-' || key == '_') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    float v = audio_volume_down(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: volume %.0f%%\n", v * 100.0f);
-                }
+            if (players[selected_output].audio_active) {
+                float v = audio_volume_down(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: volume %.0f%%\n",
+                        selected_output, v * 100.0f);
+            }
         }
         if (key == 'm' || key == 'M') {
-            for (int i = 0; i < opened; i++)
-                if (players[i].audio_active) {
-                    int muted = audio_toggle_mute(&players[i].audio);
-                    if (i == 0)
-                        fprintf(stderr, "zeroplay: %s\n",
-                                muted ? "muted" : "unmuted");
-                }
+            if (players[selected_output].audio_active) {
+                int muted = audio_toggle_mute(&players[selected_output].audio);
+                fprintf(stderr, "zeroplay[%d]: %s\n",
+                        selected_output, muted ? "muted" : "unmuted");
+            }
         }
 
         if (key == 'n' || key == 'N') {
