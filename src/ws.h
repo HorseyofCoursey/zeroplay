@@ -18,6 +18,8 @@ typedef enum {
     CMD_PAUSE,
     CMD_STOP,
     CMD_SEEK,
+    CMD_NEXT,
+    CMD_PREV,
 } CmdType;
 
 typedef struct {

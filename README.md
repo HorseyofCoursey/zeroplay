@@ -358,7 +358,9 @@ zeroplay --ws-url ws://backend.local:8080/ws --device-token <token>
 
 | Command | Fields | Description |
 |---|---|---|
-| `load` | `url` | Load and play a media URL |
+| `load` | `url` | Load and play a media URL, directory, or `.m3u`/`.txt` playlist |
+| `next` | — | Advance to the next item in the playlist loaded by `load` |
+| `previous` | — | Go back to the previous item in the playlist loaded by `load` |
 | `play` | — | Resume |
 | `pause` | — | Pause |
 | `stop` | — | Stop and unload |
@@ -382,15 +384,22 @@ If an initial path is given it auto-loops at startup so the screen is live immed
 
 | Command | Description |
 |---|---|
-| `load <path>` | Play a file once, emit `ended` on stdout at end |
-| `loadloop <path>` | Play a file, seamlessly re-looping at end |
-| `loadp <path>` | Load a file once (paused), emit `ended` on stdout at end |
-| `loadploop <path>` | Load a file (paused), seamlessly re-looping at end |
+| `load <path>` | Play a file, directory, or `.m3u`/`.txt` playlist once, emit `ended` on stdout at end |
+| `loadloop <path>` | Play a file/playlist, seamlessly re-looping the current clip at end |
+| `loadp <path>` | Load a file/playlist once (paused), emit `ended` on stdout at end |
+| `loadploop <path>` | Load a file/playlist (paused), seamlessly re-looping the current clip at end |
+| `next` | Advance to the next item in the playlist loaded by `load` |
+| `previous` | Go back to the previous item in the playlist loaded by `load` |
 | `pause` | Pause playback |
 | `resume` | Resume playback |
+| `vol <0-200>` | Set volume as a percentage |
+| `mute` | Mute audio |
+| `unmute` | Unmute audio |
 | `stop` | Stop and hold last frame |
 | `seek` | `positionMs` | Seek to position in milliseconds |
 | `quit` | Exit cleanly |
+
+Run one `--control` instance per output (e.g. one per `--audio-device`) to give each its own independent playlist and volume.
 
 ### Events (stdout)
 
