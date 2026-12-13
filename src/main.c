@@ -105,8 +105,10 @@ static void print_usage(void)
         "                          across clips (no console flash between videos).\n"
         "                          commands: load <path> | loadloop <path> | loadp <path> | loadploop <path> | \n"
         "                          next | previous | pause | resume | seek | vol <0-200> | mute | unmute |\n"
-        "                          stop | quit. <path> may be a single file or a directory/.m3u/.txt\n"
-        "                          playlist; next/previous navigate it. run one --control instance per\n"
+        "                          subnext | subprev | subon | suboff | stop | quit. <path> may be a single\n"
+        "                          file or a directory/.m3u/.txt playlist; next/previous navigate it.\n"
+        "                          subnext/subprev cycle embedded subtitle tracks; subon/suboff show/hide\n"
+        "                          them without unloading. run one --control instance per\n"
         "                          output (e.g. one per --audio-device) for independent volume. emits 'ended' on stdout when\n"
         "                          a non-looping clip finishes. an optional initial\n"
         "                          path is auto-looped at startup.\n"
@@ -124,6 +126,8 @@ static void print_usage(void)
         "  + / -                   volume up / down (selected output only)\n"
         "  m                       mute / unmute (selected output only)\n"
         "  i / o                   previous / next chapter\n"
+        "  [ / ]                   previous / next embedded subtitle track (selected output)\n"
+        "  s                       toggle subtitles on/off (selected output)\n"
         "  n                       skip to next playlist item\n"
         "  b                       go to previous playlist item\n"
         "  q / esc                 quit\n",
@@ -380,6 +384,8 @@ typedef struct {
     pthread_t        stid;
     int              sub_active;
     int              sub_embedded;
+    int              sub_visible;   /* 0 = decoding but hidden (toggled off) */
+    int              sub_track;     /* position in demux's subtitle track list */
     const char      *last_sub_text;
 
     int          loop;
@@ -731,6 +737,8 @@ static int player_open_video(PlayerContext *p, const char *filename,
     /* ---- Subtitles ---- */
     p->sub_active    = 0;
     p->sub_embedded  = 0;
+    p->sub_visible   = 1;
+    p->sub_track     = 0;
     p->last_sub_text = NULL;
 
     const char *sub_path = opt->sub_path;
@@ -786,6 +794,67 @@ static void player_seek(PlayerContext *p, int64_t target_us)
     p->last_sub_text = NULL;
 
     player_threads_start(p);
+}
+
+/*
+ * Switch to another embedded subtitle track (delta = +1/-1, wrapping).
+ * Returns -1 if there is no other track (external .srt, or only one/zero
+ * embedded streams) and does nothing in that case.
+ *
+ * Reopening the subtitle decoder for a different native stream mid-playback
+ * races the demux thread, which keeps pushing packets for whichever stream
+ * subtitle_stream_idx currently names. The only safe way to repoint it is
+ * the same stop-everything/reseek/restart sequence player_seek() already
+ * uses for ordinary seeks, so this switch costs a seek-sized hiccup and
+ * resumes at the same position.
+ */
+static int player_switch_subtitle_track(PlayerContext *p, int delta)
+{
+    if (!p->pipeline_open || !p->sub_embedded) return -1;
+
+    int count = demux_subtitle_count(&p->demux);
+    if (count < 2) return -1;
+
+    int next = ((p->sub_track + delta) % count + count) % count;
+    if (next == p->sub_track) return -1;
+
+    int64_t resume_us = p->current_pts;
+
+    if (p->held_frame) { vdec_requeue_frame(&p->vdec, p->held_frame); p->held_frame = NULL; }
+    if (p->prev_frame) { vdec_requeue_frame(&p->vdec, p->prev_frame); p->prev_frame  = NULL; }
+
+    player_threads_stop(p);
+
+    subtitle_close(&p->sub);
+    demux_select_subtitle(&p->demux, next);
+    p->sub_track = next;
+
+    AVStream *sub_stream =
+        p->demux.fmt_ctx->streams[p->demux.subtitle_stream_idx];
+    if (subtitle_open(&p->sub, sub_stream, &p->sub_queue) != 0) {
+        fprintf(stderr, "subtitle: failed to open track %d\n", next);
+        p->sub_active   = 0;
+        p->sub_embedded = 0;
+        p->demux.subtitle_queue = NULL;
+    }
+
+    demux_seek(&p->demux, resume_us);
+    if (p->audio_active && p->separate_audio)
+        demux_seek(&p->demux_audio, resume_us);
+    vdec_flush(&p->vdec);
+    if (p->audio_active) audio_flush(&p->audio);
+    player_queues_reinit(p);
+
+    p->wall_start    = 0;
+    p->frame_count   = 0;
+    p->eos           = 0;
+    p->last_sub_text = NULL;
+
+    player_threads_start(p);
+
+    fprintf(stderr, "zeroplay[%d]: subtitle track %d/%d\n",
+            p->output_idx, p->sub_track + 1, count);
+    return 0;
 }
 
 static int show_image(PlayerContext *p, const char *path, DrmContext *drm, int64_t image_duration_us )
@@ -1101,6 +1170,25 @@ static int run_ws_mode(Options *opt)
                     fprintf(stderr, "zeroplay: seek to %.1fs\n", target_us / 1e6);
                 }
                 break;
+            case CMD_SUB_NEXT:
+            case CMD_SUB_PREV: {
+                int delta = (cmd.type == CMD_SUB_NEXT) ? 1 : -1;
+                if (player_switch_subtitle_track(&player, delta) < 0)
+                    fprintf(stderr, "zeroplay: no other subtitle track\n");
+                break;
+            }
+            case CMD_SUB_ON:
+            case CMD_SUB_OFF: {
+                int want_on = (cmd.type == CMD_SUB_ON);
+                if (player.sub_active) {
+                    player.sub_visible = want_on;
+                    if (!want_on)
+                        drm_subtitle_update(&drm, player.output_idx, NULL);
+                    player.last_sub_text = NULL;
+                }
+                fprintf(stderr, "zeroplay: subtitles %s\n", want_on ? "on" : "off");
+                break;
+            }
             default:
                 break;
             }
@@ -1141,7 +1229,7 @@ static int run_ws_mode(Options *opt)
         p->current_pts = frame->pts_us;
         ws_shared_state_set_position(&shared, frame->pts_us / 1e6);
 
-        if (p->sub_active) {
+        if (p->sub_active && p->sub_visible) {
             const char *sub = subtitle_get_active(&p->sub, p->current_pts);
             if (sub != p->last_sub_text) {
                 drm_subtitle_update(&drm, p->output_idx, sub);
@@ -1479,6 +1567,20 @@ static int run_control_mode(Options *opt)
             } else if (strcmp(cmd, "unmute") == 0) {
                 if (player.audio_active) player.audio.muted = 0;
                 fprintf(stderr, "zeroplay[%d]: unmuted\n", player.output_idx);
+            } else if (strcmp(cmd, "subnext") == 0 || strcmp(cmd, "subprev") == 0) {
+                int delta = (strcmp(cmd, "subnext") == 0) ? 1 : -1;
+                if (player_switch_subtitle_track(&player, delta) < 0)
+                    fprintf(stderr, "zeroplay: no other subtitle track\n");
+            } else if (strcmp(cmd, "subon") == 0 || strcmp(cmd, "suboff") == 0) {
+                int want_on = (strcmp(cmd, "subon") == 0);
+                if (player.sub_active) {
+                    player.sub_visible = want_on;
+                    if (!want_on && !osd_visible)
+                        drm_subtitle_update(&drm, player.output_idx, NULL);
+                    player.last_sub_text = NULL;
+                }
+                fprintf(stderr, "zeroplay[%d]: subtitles %s\n",
+                        player.output_idx, want_on ? "on" : "off");
             } else if (strcmp(cmd, "stop") == 0) {
                 player_close_pipeline(&player);
                 current_loop    = 0;
@@ -1595,7 +1697,7 @@ static int run_control_mode(Options *opt)
 
         p->current_pts = frame->pts_us;
 
-        if (p->sub_active) {
+        if (p->sub_active && p->sub_visible) {
             const char *sub = subtitle_get_active(&p->sub, p->current_pts);
             if (sub != p->last_sub_text) {
                 if (!osd_visible)
@@ -1758,6 +1860,23 @@ int main(int argc, char *argv[])
             }
         }
 
+        if (key == '[' || key == ']') {
+            int delta = (key == ']') ? 1 : -1;
+            if (player_switch_subtitle_track(&players[selected_output], delta) < 0)
+                fprintf(stderr, "zeroplay[%d]: no other subtitle track\n", selected_output);
+        }
+        if (key == 's' || key == 'S') {
+            PlayerContext *sp = &players[selected_output];
+            if (sp->sub_active) {
+                sp->sub_visible = !sp->sub_visible;
+                if (!sp->sub_visible)
+                    drm_subtitle_update(&drm, sp->output_idx, NULL);
+                sp->last_sub_text = NULL;
+                fprintf(stderr, "zeroplay[%d]: subtitles %s\n",
+                        selected_output, sp->sub_visible ? "on" : "off");
+            }
+        }
+
         if (key == 'n' || key == 'N') {
             for (int i = 0; i < opened; i++) {
                 player_close_pipeline(&players[i]);
@@ -1885,7 +2004,7 @@ int main(int argc, char *argv[])
 
             p->current_pts = frame->pts_us;
 
-            if (p->sub_active) {
+            if (p->sub_active && p->sub_visible) {
                 const char *sub = subtitle_get_active(&p->sub, p->current_pts);
                 if (sub != p->last_sub_text) {
                     drm_subtitle_update(&drm, p->output_idx, sub);
