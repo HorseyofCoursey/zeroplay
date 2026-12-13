@@ -20,6 +20,10 @@ typedef enum {
     CMD_SEEK,
     CMD_NEXT,
     CMD_PREV,
+    CMD_SUB_NEXT,
+    CMD_SUB_PREV,
+    CMD_SUB_ON,
+    CMD_SUB_OFF,
 } CmdType;
 
 typedef struct {

@@ -224,6 +224,8 @@ loop. Directories and single files are not re-scanned this way.
 | `+` / `=` | Volume up 10% |
 | `-` | Volume down 10% |
 | `m` | Mute / unmute |
+| `[` / `]` | Previous / next embedded subtitle track |
+| `s` | Toggle subtitles on/off |
 | `n` | Next playlist item |
 | `b` | Previous playlist item |
 | `i` / `o` | Previous / next chapter |
@@ -237,7 +239,9 @@ ZeroPlay renders subtitles via a DRM overlay plane — composited by the display
 
 - **Auto-detection** — a `.srt` file with the same name as the video is loaded automatically
 - **Explicit file** — use `--sub subtitles.srt`
-- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically
+- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically; the first track found plays by default
+- **Multiple tracks** — cycle through embedded subtitle tracks with `[` / `]` (or `subnext`/`subprev` in control/WebSocket mode); switching re-seeks to the current position, so expect a brief hiccup
+- **Show/hide** — toggle with `s` (or `subon`/`suboff` in control/WebSocket mode) without unloading the track
 - **Font** — DejaVu Sans Bold 36px when `libfreetype-dev` is installed; built-in bitmap font otherwise
 
 ---
@@ -365,6 +369,10 @@ zeroplay --ws-url ws://backend.local:8080/ws --device-token <token>
 | `pause` | — | Pause |
 | `stop` | — | Stop and unload |
 | `seek` | `positionMs` | Seek to position in milliseconds |
+| `subnext` | — | Switch to the next embedded subtitle track (wraps); re-seeks to the current position |
+| `subprev` | — | Switch to the previous embedded subtitle track (wraps); re-seeks to the current position |
+| `subon` | — | Show subtitles without unloading the track |
+| `suboff` | — | Hide subtitles without unloading the track |
 
 Reconnects automatically with exponential backoff (1s → 30s).
 
@@ -395,6 +403,10 @@ If an initial path is given it auto-loops at startup so the screen is live immed
 | `vol <0-200>` | Set volume as a percentage |
 | `mute` | Mute audio |
 | `unmute` | Unmute audio |
+| `subnext` | Switch to the next embedded subtitle track (wraps); re-seeks to the current position |
+| `subprev` | Switch to the previous embedded subtitle track (wraps); re-seeks to the current position |
+| `subon` | Show subtitles without unloading the track |
+| `suboff` | Hide subtitles without unloading the track |
 | `stop` | Stop and hold last frame |
 | `seek` | `positionMs` | Seek to position in milliseconds |
 | `quit` | Exit cleanly |
