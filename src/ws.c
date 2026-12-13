@@ -384,6 +384,10 @@ static void ws_handle_message(WsContext *ctx, const char *data, size_t len)
         cmd.type = CMD_PAUSE;
     } else if (strcmp(op, "stop") == 0) {
         cmd.type = CMD_STOP;
+    } else if (strcmp(op, "next") == 0) {
+        cmd.type = CMD_NEXT;
+    } else if (strcmp(op, "previous") == 0) {
+        cmd.type = CMD_PREV;
     } else if (strcmp(op, "seek") == 0) {
         cJSON *pos_item = cJSON_GetObjectItem(root, "positionMs");
         if (!pos_item || !cJSON_IsNumber(pos_item)) {

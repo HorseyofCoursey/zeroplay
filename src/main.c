@@ -104,9 +104,10 @@ static void print_usage(void)
         "  --control               read newline commands on stdin, hold the display\n"
         "                          across clips (no console flash between videos).\n"
         "                          commands: load <path> | loadloop <path> | loadp <path> | loadploop <path> | \n"
-        "                          pause | resume | seek | vol <0-200> | mute | unmute | stop | quit.\n"
-        "                          run one --control instance per output (e.g. one per --audio-device)\n"
-        "                          to give each its own independent volume. emits 'ended' on stdout when\n"
+        "                          next | previous | pause | resume | seek | vol <0-200> | mute | unmute |\n"
+        "                          stop | quit. <path> may be a single file or a directory/.m3u/.txt\n"
+        "                          playlist; next/previous navigate it. run one --control instance per\n"
+        "                          output (e.g. one per --audio-device) for independent volume. emits 'ended' on stdout when\n"
         "                          a non-looping clip finishes. an optional initial\n"
         "                          path is auto-looped at startup.\n"
         "\n"
@@ -992,11 +993,19 @@ static int run_ws_mode(Options *opt)
                 paused = 0;
                 audio_started = 0;
 
+                /* cmd.url is opened as a playlist (single file, directory,
+                 * or .m3u/.txt) so next/previous can navigate it afterwards. */
                 char path[PLAYLIST_ITEM_PATH_SIZE];
-                char path_audio[PLAYLIST_ITEM_PATH_SIZE];
+                char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
                 parse_separated_video_audio_url(cmd.url, path, path_audio);
 
-                if (player_open_video(&player, path, path_audio, opt) < 0) {
+                playlist_close(&player.playlist);
+                PlaylistItem *item = NULL;
+                if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                                   opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+                    item = playlist_current(&player.playlist);
+
+                if (!item || player_open_video(&player, item->path, item->path_audio, opt) < 0) {
                     fprintf(stderr, "zeroplay: failed to open %s\n", cmd.url);
                     ws_shared_state_set_idle(&shared, 1);
                     ws_shared_state_set_url(&shared, NULL);
@@ -1006,7 +1015,40 @@ static int run_ws_mode(Options *opt)
                         audio_pause(&player.audio);
                     player_threads_start(&player);
                     ws_shared_state_set_idle(&shared, 0);
-                    ws_shared_state_set_url(&shared, cmd.url);
+                    ws_shared_state_set_url(&shared, item->path);
+                    ws_shared_state_set_paused(&shared, 0);
+                }
+                break;
+            }
+            case CMD_NEXT:
+            case CMD_PREV: {
+                int is_next = (cmd.type == CMD_NEXT);
+                int ok = is_next ? (playlist_advance(&player.playlist) == 0)
+                                   : (playlist_prev(&player.playlist) == 0);
+                if (!ok) {
+                    fprintf(stderr, "zeroplay: no %s item in playlist\n",
+                            is_next ? "next" : "previous");
+                    break;
+                }
+
+                PlaylistItem *item = playlist_current(&player.playlist);
+                if (!item) break;
+
+                player_close_pipeline(&player);
+                paused = 0;
+                audio_started = 0;
+
+                if (player_open_video(&player, item->path, item->path_audio, opt) < 0) {
+                    fprintf(stderr, "zeroplay: failed to open %s\n", item->path);
+                    ws_shared_state_set_idle(&shared, 1);
+                    ws_shared_state_set_url(&shared, NULL);
+                    ws_shared_state_set_position(&shared, -1.0);
+                } else {
+                    if (player.audio_active)
+                        audio_pause(&player.audio);
+                    player_threads_start(&player);
+                    ws_shared_state_set_idle(&shared, 0);
+                    ws_shared_state_set_url(&shared, item->path);
                     ws_shared_state_set_paused(&shared, 0);
                 }
                 break;
@@ -1232,19 +1274,31 @@ static int run_control_mode(Options *opt)
     printf("ready\n");
     fflush(stdout);
 
-    /* Optional initial path is auto-looped so the screen is live immediately. */
+    /* Optional initial path is auto-looped so the screen is live immediately.
+     * It's opened as a playlist (single file, directory, or .m3u/.txt) so
+     * next/previous can navigate it right away, same as a "load" command. */
     if (opt->path_count > 0) {
-        PlaylistItemType type = type_from_ext(opt->paths[0]);
+        char path[PLAYLIST_ITEM_PATH_SIZE];
+        char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
+        parse_separated_video_audio_url(opt->paths[0], path, path_audio);
 
-        if(type == ITEM_IMAGE){
-            if (show_image(&player, opt->paths[0], &drm, 0) < 0) {
-                fprintf(stderr, "zeroplay: failed to open initial image '%s'\n", opt->paths[0]);
-                current_path[0] = '\0';
-            }else{
-                play_image = 1;
+        PlaylistItem *item = NULL;
+        if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                           opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+            item = playlist_current(&player.playlist);
+
+        if (!item) {
+            fprintf(stderr, "zeroplay: failed to open initial path '%s'\n", opt->paths[0]);
+        } else if (item->type == ITEM_IMAGE) {
+            if (show_image(&player, item->path, &drm, 0) < 0) {
+                fprintf(stderr, "zeroplay: failed to open initial image '%s'\n", item->path);
+            } else {
+                play_image   = 1;
+                current_loop = 1;
             }
-        } else{
-            parse_separated_video_audio_url(opt->paths[0], current_path, current_audio);
+        } else {
+            snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+            snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
             if (player_open_video(&player, current_path, current_audio, opt) == 0) {
                 if (player.audio_active) audio_pause(&player.audio);
                 player_threads_start(&player);
@@ -1269,7 +1323,6 @@ static int run_control_mode(Options *opt)
             if ((strcmp(cmd, "load") == 0 || strcmp(cmd, "loadloop") == 0
                  || strcmp(cmd, "loadp") == 0 || strcmp(cmd, "loadploop") == 0)
                     && arg && *arg) {
-                PlaylistItemType type = type_from_ext(arg);
                 int loop          = (strcmp(cmd, "loadloop") == 0 || strcmp(cmd, "loadploop") == 0);
                 int start_paused  = (cmd[4] == 'p');
 
@@ -1277,13 +1330,29 @@ static int run_control_mode(Options *opt)
                 paused        = start_paused;
                 audio_started = 0;
 
-                if(type == ITEM_IMAGE){
+                /* arg is opened as a playlist (single file, directory, or
+                 * .m3u/.txt) so next/previous can navigate it afterwards. */
+                char path[PLAYLIST_ITEM_PATH_SIZE];
+                char path_audio[PLAYLIST_ITEM_PATH_SIZE] = "";
+                parse_separated_video_audio_url(arg, path, path_audio);
+
+                playlist_close(&player.playlist);
+                PlaylistItem *item = NULL;
+                if (playlist_open(&player.playlist, path, path_audio, opt->loop,
+                                   opt->shuffle, opt->recurse, opt->yt_quality) == 0)
+                    item = playlist_current(&player.playlist);
+
+                if (!item) {
+                    fprintf(stderr, "zeroplay: failed to open '%s'\n", arg);
+                    current_path[0] = '\0';
+                    current_loop    = 0;
+                } else if (item->type == ITEM_IMAGE) {
                     int64_t image_duration_us = loop ? 0: player.image_duration_us;
 
                     current_loop = loop;
-                    if (show_image(&player, arg, &drm, image_duration_us) == 0) {
+                    if (show_image(&player, item->path, &drm, image_duration_us) == 0) {
                         fprintf(stderr, "zeroplay[%d]: showing '%s'\n",
-                                player.output_idx, basename(arg));
+                                player.output_idx, basename(item->path));
 
                         play_image = 1;
                     }
@@ -1295,7 +1364,8 @@ static int run_control_mode(Options *opt)
                     player.loop_seamless = loop && opt->loop_seamless;
 
                     play_image = 0;
-                    parse_separated_video_audio_url(arg, current_path, current_audio);
+                    snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+                    snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
                     if (player_open_video(&player, current_path, current_audio, opt) < 0) {
                         fprintf(stderr, "zeroplay: failed to open '%s'\n", current_path);
                         current_path[0] = '\0';
@@ -1308,6 +1378,46 @@ static int run_control_mode(Options *opt)
                         fprintf(stderr, "zeroplay: %s%s %s\n",
                                 loop ? "loadloop" : "load",
                                 start_paused ? " paused" : "", current_path);
+                    }
+                }
+            } else if (strcmp(cmd, "next") == 0 || strcmp(cmd, "previous") == 0) {
+                int is_next = (strcmp(cmd, "next") == 0);
+                int ok = is_next ? (playlist_advance(&player.playlist) == 0)
+                                  : (playlist_prev(&player.playlist) == 0);
+                if (!ok) {
+                    fprintf(stderr, "zeroplay: no %s item in playlist\n",
+                            is_next ? "next" : "previous");
+                    continue;
+                }
+
+                PlaylistItem *item = playlist_current(&player.playlist);
+                if (!item) continue;
+
+                player_close_pipeline(&player);
+                audio_started = 0;
+
+                if (item->type == ITEM_IMAGE) {
+                    int64_t image_duration_us = current_loop ? 0 : player.image_duration_us;
+                    if (show_image(&player, item->path, &drm, image_duration_us) == 0) {
+                        fprintf(stderr, "zeroplay[%d]: showing '%s'\n",
+                                player.output_idx, basename(item->path));
+                        play_image = 1;
+                    } else {
+                        fprintf(stderr, "zeroplay: failed to decode image '%s'\n", item->path);
+                    }
+                } else {
+                    play_image = 0;
+                    snprintf(current_path,  sizeof(current_path),  "%s", item->path);
+                    snprintf(current_audio, sizeof(current_audio), "%s", item->path_audio);
+                    if (player_open_video(&player, current_path, current_audio, opt) == 0) {
+                        if (player.audio_active) audio_pause(&player.audio);
+                        player_threads_start(&player);
+                        fprintf(stderr, "zeroplay[%d]: playing '%s'\n",
+                                player.output_idx, basename(current_path));
+                    } else {
+                        fprintf(stderr, "zeroplay: failed to open '%s'\n", current_path);
+                        current_path[0] = '\0';
+                        current_loop    = 0;
                     }
                 }
             } else if (strcmp(cmd, "osd") == 0 && arg && *arg) {
