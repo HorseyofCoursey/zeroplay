@@ -105,10 +105,12 @@ static void print_usage(void)
         "                          across clips (no console flash between videos).\n"
         "                          commands: load <path> | loadloop <path> | loadp <path> | loadploop <path> | \n"
         "                          next | previous | pause | resume | seek | vol <0-200> | mute | unmute |\n"
-        "                          subnext | subprev | subon | suboff | stop | quit. <path> may be a single\n"
-        "                          file or a directory/.m3u/.txt playlist; next/previous navigate it.\n"
-        "                          subnext/subprev cycle embedded subtitle tracks; subon/suboff show/hide\n"
-        "                          them without unloading. run one --control instance per\n"
+        "                          subnext | subprev | subon | suboff | audionext | audioprev | stop |\n"
+        "                          quit. <path> may be a single file or a directory/.m3u/.txt playlist;\n"
+        "                          next/previous navigate it. subnext/subprev cycle embedded subtitle\n"
+        "                          tracks; subon/suboff show/hide them without unloading. audionext/\n"
+        "                          audioprev cycle embedded audio tracks (volume/mute carry over).\n"
+        "                          run one --control instance per\n"
         "                          output (e.g. one per --audio-device) for independent volume. emits 'ended' on stdout when\n"
         "                          a non-looping clip finishes. an optional initial\n"
         "                          path is auto-looped at startup.\n"
@@ -128,6 +130,7 @@ static void print_usage(void)
         "  i / o                   previous / next chapter\n"
         "  [ / ]                   previous / next embedded subtitle track (selected output)\n"
         "  s                       toggle subtitles on/off (selected output)\n"
+        "  j / k                   previous / next embedded audio track (selected output)\n"
         "  n                       skip to next playlist item\n"
         "  b                       go to previous playlist item\n"
         "  q / esc                 quit\n",
@@ -378,6 +381,7 @@ typedef struct {
     pthread_t    dtid, datid, vtid, atid;
     int          pipeline_open;
     int          audio_active;
+    int          audio_track;   /* position in demux's audio track list */
 
     SubtitleContext  sub;
     Queue            sub_queue;
@@ -689,6 +693,7 @@ static int player_open_video(PlayerContext *p, const char *filename,
         return -1;
 
     p->audio_active = 0;
+    p->audio_track  = p->demux.audio_selected;
     if (!p->no_audio) {
         AVStream *audio_stream = NULL;
         if (p->separate_audio && p->demux_audio.audio_stream_idx >= 0) {
@@ -854,6 +859,76 @@ static int player_switch_subtitle_track(PlayerContext *p, int delta)
 
     fprintf(stderr, "zeroplay[%d]: subtitle track %d/%d\n",
             p->output_idx, p->sub_track + 1, count);
+    return 0;
+}
+
+/*
+ * Switch to another embedded audio track in the current file (delta =
+ * +1/-1, wrapping). Only applies when audio comes from the main file —
+ * not --no-audio, and not the separate-audio-file case (--audio paired
+ * with a second path), where there's only ever one audio stream to pick
+ * from anyway.
+ *
+ * Same stop-everything/reseek/restart cost as player_switch_subtitle_track
+ * and for the same reason: the demux thread can't be safely repointed at a
+ * different native stream while it's running. Volume and mute are saved
+ * and restored across the switch since audio_open() resets both to
+ * defaults.
+ */
+static int player_switch_audio_track(PlayerContext *p, int delta, const Options *opt)
+{
+    if (!p->pipeline_open || p->no_audio || p->separate_audio) return -1;
+
+    int count = demux_audio_count(&p->demux);
+    if (count < 2) return -1;
+
+    int next = ((p->audio_track + delta) % count + count) % count;
+    if (next == p->audio_track) return -1;
+
+    int64_t resume_us    = p->current_pts;
+    float   saved_volume = p->audio_active ? p->audio.volume : 1.0f;
+    int     saved_muted  = p->audio_active ? p->audio.muted  : 0;
+
+    if (p->held_frame) { vdec_requeue_frame(&p->vdec, p->held_frame); p->held_frame = NULL; }
+    if (p->prev_frame) { vdec_requeue_frame(&p->vdec, p->prev_frame); p->prev_frame  = NULL; }
+
+    player_threads_stop(p);
+
+    if (p->audio_active) audio_close(&p->audio);
+
+    demux_select_audio(&p->demux, next);
+    p->audio_track = next;
+
+    AVStream *audio_stream =
+        p->demux.fmt_ctx->streams[p->demux.audio_stream_idx];
+    p->audio_active = (audio_open(&p->audio, audio_stream,
+                                   resolve_audio_device(opt, p->output_idx),
+                                   &p->audio_queue, p->no_downmix) == 0);
+    if (p->audio_active) {
+        p->audio.volume = saved_volume;
+        p->audio.muted  = saved_muted;
+    } else {
+        fprintf(stderr, "audio: failed to open track %d\n", next);
+        /* Nobody will drain audio_queue — stop the demux thread from ever
+         * routing packets into it, or it blocks there forever. */
+        p->demux.audio_stream_idx = -1;
+    }
+
+    demux_seek(&p->demux, resume_us);
+    vdec_flush(&p->vdec);
+    if (p->audio_active) audio_flush(&p->audio);
+    if (p->sub_active)   subtitle_flush(&p->sub);
+    player_queues_reinit(p);
+
+    p->wall_start    = 0;
+    p->frame_count   = 0;
+    p->eos           = 0;
+    p->last_sub_text = NULL;
+
+    player_threads_start(p);
+
+    fprintf(stderr, "zeroplay[%d]: audio track %d/%d\n",
+            p->output_idx, p->audio_track + 1, count);
     return 0;
 }
 
@@ -1187,6 +1262,13 @@ static int run_ws_mode(Options *opt)
                     player.last_sub_text = NULL;
                 }
                 fprintf(stderr, "zeroplay: subtitles %s\n", want_on ? "on" : "off");
+                break;
+            }
+            case CMD_AUDIO_NEXT:
+            case CMD_AUDIO_PREV: {
+                int delta = (cmd.type == CMD_AUDIO_NEXT) ? 1 : -1;
+                if (player_switch_audio_track(&player, delta, opt) < 0)
+                    fprintf(stderr, "zeroplay: no other audio track\n");
                 break;
             }
             default:
@@ -1571,6 +1653,10 @@ static int run_control_mode(Options *opt)
                 int delta = (strcmp(cmd, "subnext") == 0) ? 1 : -1;
                 if (player_switch_subtitle_track(&player, delta) < 0)
                     fprintf(stderr, "zeroplay: no other subtitle track\n");
+            } else if (strcmp(cmd, "audionext") == 0 || strcmp(cmd, "audioprev") == 0) {
+                int delta = (strcmp(cmd, "audionext") == 0) ? 1 : -1;
+                if (player_switch_audio_track(&player, delta, opt) < 0)
+                    fprintf(stderr, "zeroplay: no other audio track\n");
             } else if (strcmp(cmd, "subon") == 0 || strcmp(cmd, "suboff") == 0) {
                 int want_on = (strcmp(cmd, "subon") == 0);
                 if (player.sub_active) {
@@ -1864,6 +1950,11 @@ int main(int argc, char *argv[])
             int delta = (key == ']') ? 1 : -1;
             if (player_switch_subtitle_track(&players[selected_output], delta) < 0)
                 fprintf(stderr, "zeroplay[%d]: no other subtitle track\n", selected_output);
+        }
+        if (key == 'j' || key == 'k') {
+            int delta = (key == 'k') ? 1 : -1;
+            if (player_switch_audio_track(&players[selected_output], delta, &opt) < 0)
+                fprintf(stderr, "zeroplay[%d]: no other audio track\n", selected_output);
         }
         if (key == 's' || key == 'S') {
             PlayerContext *sp = &players[selected_output];
