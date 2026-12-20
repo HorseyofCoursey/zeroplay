@@ -396,6 +396,10 @@ static void ws_handle_message(WsContext *ctx, const char *data, size_t len)
         cmd.type = CMD_SUB_ON;
     } else if (strcmp(op, "suboff") == 0) {
         cmd.type = CMD_SUB_OFF;
+    } else if (strcmp(op, "audionext") == 0) {
+        cmd.type = CMD_AUDIO_NEXT;
+    } else if (strcmp(op, "audioprev") == 0) {
+        cmd.type = CMD_AUDIO_PREV;
     } else if (strcmp(op, "seek") == 0) {
         cJSON *pos_item = cJSON_GetObjectItem(root, "positionMs");
         if (!pos_item || !cJSON_IsNumber(pos_item)) {
