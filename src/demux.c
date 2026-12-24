@@ -123,8 +123,11 @@ int demux_open(DemuxContext *ctx, const char *filename,
 
     /* Select streams — prefer H.264 video over HEVC/other codecs that the
      * Pi Zero's V4L2 M2M decoder doesn't support. */
+    int audio_default_pos    = -1;
+    int subtitle_default_pos = -1;
     for (unsigned int i = 0; i < ctx->fmt_ctx->nb_streams; i++) {
-        AVCodecParameters *par = ctx->fmt_ctx->streams[i]->codecpar;
+        AVStream *st = ctx->fmt_ctx->streams[i];
+        AVCodecParameters *par = st->codecpar;
 
         if (par->codec_type == AVMEDIA_TYPE_VIDEO &&
             ctx->video_stream_idx == -1 &&
@@ -132,18 +135,37 @@ int demux_open(DemuxContext *ctx, const char *filename,
             ctx->video_stream_idx = (int)i;
 
         if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
-            if (ctx->audio_count < DEMUX_MAX_AUDIO_STREAMS)
+            if (ctx->audio_count < DEMUX_MAX_AUDIO_STREAMS) {
+                if (audio_default_pos == -1 && (st->disposition & AV_DISPOSITION_DEFAULT))
+                    audio_default_pos = ctx->audio_count;
                 ctx->audio_indices[ctx->audio_count++] = (int)i;
+            }
             if (ctx->audio_stream_idx == -1)
                 ctx->audio_stream_idx = (int)i;
         }
 
         if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) {
-            if (ctx->subtitle_count < DEMUX_MAX_SUBTITLE_STREAMS)
+            if (ctx->subtitle_count < DEMUX_MAX_SUBTITLE_STREAMS) {
+                if (subtitle_default_pos == -1 && (st->disposition & AV_DISPOSITION_DEFAULT))
+                    subtitle_default_pos = ctx->subtitle_count;
                 ctx->subtitle_indices[ctx->subtitle_count++] = (int)i;
+            }
             if (ctx->subtitle_stream_idx == -1)
                 ctx->subtitle_stream_idx = (int)i;
         }
+    }
+
+    /* Containers with multiple audio/subtitle tracks (dubs, multi-language
+     * rips) flag one as the default via disposition — honor it instead of
+     * blindly taking whichever track happens to come first in file order,
+     * which often isn't the one the muxer intends to play automatically. */
+    if (audio_default_pos > 0) {
+        ctx->audio_stream_idx = ctx->audio_indices[audio_default_pos];
+        ctx->audio_selected   = audio_default_pos;
+    }
+    if (subtitle_default_pos > 0) {
+        ctx->subtitle_stream_idx = ctx->subtitle_indices[subtitle_default_pos];
+        ctx->subtitle_selected   = subtitle_default_pos;
     }
 
     if (separate_audio) {
@@ -591,8 +613,15 @@ int demux_select_subtitle(DemuxContext *ctx, int which)
 {
     if (which < 0 || which >= ctx->subtitle_count)
         return -1;
+    /* demux_open() set every non-selected stream's discard to AVDISCARD_ALL
+     * so libavformat drops their packets before av_read_frame() ever
+     * returns them (see the comment there) — that flag has to move with the
+     * selection or the newly-picked stream's packets keep getting silently
+     * discarded at the demuxer level, never reaching our own routing. */
+    ctx->fmt_ctx->streams[ctx->subtitle_stream_idx]->discard = AVDISCARD_ALL;
     ctx->subtitle_stream_idx = ctx->subtitle_indices[which];
     ctx->subtitle_selected   = which;
+    ctx->fmt_ctx->streams[ctx->subtitle_stream_idx]->discard = AVDISCARD_DEFAULT;
     return 0;
 }
 
@@ -605,8 +634,11 @@ int demux_select_audio(DemuxContext *ctx, int which)
 {
     if (which < 0 || which >= ctx->audio_count)
         return -1;
+    /* See demux_select_subtitle() above — same discard-flag handoff. */
+    ctx->fmt_ctx->streams[ctx->audio_stream_idx]->discard = AVDISCARD_ALL;
     ctx->audio_stream_idx = ctx->audio_indices[which];
     ctx->audio_selected   = which;
+    ctx->fmt_ctx->streams[ctx->audio_stream_idx]->discard = AVDISCARD_DEFAULT;
     return 0;
 }
 

@@ -240,7 +240,7 @@ ZeroPlay renders subtitles via a DRM overlay plane — composited by the display
 
 - **Auto-detection** — a `.srt` file with the same name as the video is loaded automatically
 - **Explicit file** — use `--sub subtitles.srt`
-- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically; the first track found plays by default
+- **Embedded** — MKV files with embedded SRT/subrip subtitle tracks work automatically; whichever track the container flags as default plays, or the first one found if none is flagged
 - **Multiple tracks** — cycle through embedded subtitle tracks with `[` / `]` (or `subnext`/`subprev` in control/WebSocket mode); switching re-seeks to the current position, so expect a brief hiccup
 - **Show/hide** — toggle with `s` (or `subon`/`suboff` in control/WebSocket mode) without unloading the track
 - **Font** — DejaVu Sans Bold 36px when `libfreetype-dev` is installed; built-in bitmap font otherwise
@@ -277,7 +277,8 @@ ZeroPlay auto-detects the HDMI audio device and routes through the `hdmi:` ALSA 
 The hardware's native sample rate is probed at startup to avoid pitch distortion from resampling.
 
 **Multiple audio tracks** — MKV/AVI files with more than one embedded audio track (dubs,
-commentary) play the first one by default. Cycle through the rest with `j` / `k` (or
+commentary) play whichever one the container flags as default, or the first track if none
+is flagged. Cycle through the rest with `j` / `k` (or
 `audionext`/`audioprev` in control/WebSocket mode); volume and mute carry over across the
 switch. Like subtitle track switching, this re-seeks to the current position, so expect a
 brief hiccup. Doesn't apply when audio comes from a separate file (paired path) — there's
